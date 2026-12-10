@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 
 // ---- where the drafts live (override with CAPCUT_DRAFTS_DIR) ----
 const STD_WIN = path.join(os.homedir(), 'AppData/Local/CapCut/User Data/Projects/com.lveditor.draft');
@@ -19,19 +19,27 @@ const CANDIDATES = [
 export const DRAFTS_DIR =
   CANDIDATES.find(d => { try { return fs.statSync(d).isDirectory(); } catch { return false; } })
   || (process.platform === 'win32' ? STD_WIN : STD_MAC);
+// audit 2026-12-10: CapCut на macOS хранит таймлайн в draft_info.json (тот же формат)
+const CONTENT_FILE = process.platform === 'darwin' ? 'draft_info.json' : 'draft_content.json';
 // a draft known to contain video/text/audio layers, used to harvest templates
 const TEMPLATE_DRAFT = process.env.CAPCUT_TEMPLATE_DRAFT || '0723';
+
+// audit 2026-12-10: имя черновика только как имя папки, без ../ и слешей
+function draftDir(name) {
+  if (!name || name !== path.basename(name) || name === '.' || name === '..') throw new Error(`bad draft name: ${name}`);
+  return path.join(DRAFTS_DIR, name);
+}
 
 const uid = () => crypto.randomUUID().toUpperCase();
 const clone = o => JSON.parse(JSON.stringify(o));
 const US = 1e6;
 
 function probeDur(file) {
-  try { return Math.round(parseFloat(execSync(`ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "${file}"`).toString().trim()) * US); }
+  try { return Math.round(parseFloat(execFileSync('ffprobe', ['-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1', file]).toString().trim()) * US); }
   catch { return 5 * US; }
 }
 function probeWH(file) {
-  try { const [w, h] = execSync(`ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "${file}"`).toString().trim().split('x').map(Number); return { w: w || 1920, h: h || 1080 }; }
+  try { const [w, h] = execFileSync('ffprobe', ['-v','error','-select_streams','v:0','-show_entries','stream=width,height','-of','csv=p=0:s=x', file]).toString().trim().split('x').map(Number); return { w: w || 1920, h: h || 1080 }; }
   catch { return { w: 1920, h: 1080 }; }
 }
 
@@ -60,28 +68,29 @@ function harvest(content) {
 
 export function listDrafts() {
   let names = [];
-  try { names = fs.readdirSync(DRAFTS_DIR).filter(n => { try { return fs.statSync(path.join(DRAFTS_DIR, n)).isDirectory() && fs.existsSync(path.join(DRAFTS_DIR, n, 'draft_content.json')); } catch { return false; } }); } catch {}
+  try { names = fs.readdirSync(DRAFTS_DIR).filter(n => { try { return fs.statSync(path.join(DRAFTS_DIR, n)).isDirectory() && fs.existsSync(path.join(DRAFTS_DIR, n, CONTENT_FILE)); } catch { return false; } }); } catch {}
   return names.map(name => {
     const dir = path.join(DRAFTS_DIR, name);
     let dur = null;
-    try { dur = JSON.parse(fs.readFileSync(path.join(dir, 'draft_content.json'), 'utf8')).duration / US; } catch {}
+    try { dur = JSON.parse(fs.readFileSync(path.join(dir, CONTENT_FILE), 'utf8')).duration / US; } catch {}
     return { name, locked: fs.existsSync(path.join(dir, '.locked')), durationSec: dur };
   });
 }
 
 // is CapCut running? (writing while open gets clobbered by autosave)
 function capcutRunning() {
-  if (process.platform !== 'win32') return false;
-  try { return /CapCut\.exe/i.test(execSync('tasklist /FI "IMAGENAME eq CapCut.exe" /NH', { encoding: 'utf8' })); }
+  // audit 2026-12-10: на macOS проверка тоже нужна, иначе автосейв CapCut затрёт правку
+  if (process.platform !== 'win32') { try { execFileSync('pgrep', ['-x', 'CapCut']); return true; } catch { return false; } }
+  try { return /CapCut\.exe/i.test(execFileSync('tasklist', ['/FI', 'IMAGENAME eq CapCut.exe', '/NH'], { encoding: 'utf8' })); }
   catch { return false; }
 }
 
 export class CapCutDraft {
   constructor(name) {
     this.name = name;
-    this.dir = path.join(DRAFTS_DIR, name);
-    if (!fs.existsSync(path.join(this.dir, 'draft_content.json'))) throw new Error(`draft not found: ${name} (in ${DRAFTS_DIR})`);
-    this.content = JSON.parse(fs.readFileSync(path.join(this.dir, 'draft_content.json'), 'utf8'));
+    this.dir = draftDir(name);
+    if (!fs.existsSync(path.join(this.dir, CONTENT_FILE))) throw new Error(`draft not found: ${name} (in ${DRAFTS_DIR})`);
+    this.content = JSON.parse(fs.readFileSync(path.join(this.dir, CONTENT_FILE), 'utf8'));
     this.metaPath = path.join(this.dir, 'draft_meta_info.json');
     this.meta = fs.existsSync(this.metaPath) ? JSON.parse(fs.readFileSync(this.metaPath, 'utf8')) : null;
     this._tpl = null;
@@ -91,7 +100,7 @@ export class CapCutDraft {
     let t = harvest(this.content);
     // fill any missing segment type from the template draft
     if (!t.video || !t.text || !t.audio) {
-      try { const base = JSON.parse(fs.readFileSync(path.join(DRAFTS_DIR, TEMPLATE_DRAFT, 'draft_content.json'), 'utf8')); const bt = harvest(base);
+      try { const base = JSON.parse(fs.readFileSync(path.join(DRAFTS_DIR, TEMPLATE_DRAFT, CONTENT_FILE), 'utf8')); const bt = harvest(base);
         for (const k of ['video', 'audio', 'text', 'image']) if (!t[k] && bt[k]) t[k] = bt[k];
         for (const k of Object.keys(bt.tracks)) if (!t.tracks[k]) t.tracks[k] = bt.tracks[k];
       } catch {}
@@ -277,7 +286,7 @@ export class CapCutDraft {
       if (capcutRunning()) throw new Error('CapCut is running. Close it before saving, or pass force:true.');
     }
     const v = this.validate();
-    const cPath = path.join(this.dir, 'draft_content.json');
+    const cPath = path.join(this.dir, CONTENT_FILE);
     try { fs.copyFileSync(cPath, cPath + '.mcpbak'); } catch {}
     const tmp = cPath + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(this.content)); fs.renameSync(tmp, cPath);
     if (this.meta) { try { fs.copyFileSync(this.metaPath, this.metaPath + '.mcpbak'); } catch {} const mt = this.metaPath + '.tmp'; fs.writeFileSync(mt, JSON.stringify(this.meta)); fs.renameSync(mt, this.metaPath); }
@@ -287,8 +296,8 @@ export class CapCutDraft {
 
 // clone a whole draft folder to a new name (valid scaffolding), optionally emptied
 export function cloneDraft(base, newName, { empty = false } = {}) {
-  const src = path.join(DRAFTS_DIR, base), dst = path.join(DRAFTS_DIR, newName);
-  if (!fs.existsSync(path.join(src, 'draft_content.json'))) throw new Error(`base draft not found: ${base}`);
+  const src = draftDir(base), dst = draftDir(newName);
+  if (!fs.existsSync(path.join(src, CONTENT_FILE))) throw new Error(`base draft not found: ${base}`);
   if (fs.existsSync(dst)) throw new Error(`draft already exists: ${newName}`);
   fs.mkdirSync(dst, { recursive: true });
   for (const fn of fs.readdirSync(src)) { const s = path.join(src, fn); try { if (fs.statSync(s).isFile()) fs.copyFileSync(s, path.join(dst, fn)); } catch {} }
@@ -297,7 +306,7 @@ export function cloneDraft(base, newName, { empty = false } = {}) {
     for (const k of Object.keys(d.content.materials)) if (Array.isArray(d.content.materials[k])) d.content.materials[k] = [];
     for (const tr of d.content.tracks) tr.segments = [];
     d.content.duration = 0; d.content.id = uid(); d.content.name = newName;
-    fs.writeFileSync(path.join(dst, 'draft_content.json'), JSON.stringify(d.content));
+    fs.writeFileSync(path.join(dst, CONTENT_FILE), JSON.stringify(d.content));
   }
   return { created: newName, dir: dst };
 }
